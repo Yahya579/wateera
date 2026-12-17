@@ -1158,6 +1158,7 @@
         // ==========================================
         const SUPABASE_URL = "https://gjisgyyazjhjpkiebtkq.supabase.co";
         const SUPABASE_ANON_KEY = "sb_publishable_3ehDr74O8XY4XJPVPMJ7Yw_cfeZf5p4";
+        const LOCAL_BACKUP_KEY = "wateera_local_backup";
 
         let supabaseClient = null;
         let currentUser = null;
@@ -1185,8 +1186,9 @@
             toast.className = `${bgColor} text-white px-4 py-3 rounded-2xl shadow-xl flex items-center gap-3 text-xs font-bold transform transition-all duration-300 translate-y-2 opacity-0`;
 
             const icon = type === 'error' ? 'ph-warning-circle' : 'ph-check-circle';
+            const iconColor = type === 'error' ? 'text-white' : 'text-emerald-400';
             toast.innerHTML = `
-                <i class="ph-bold ${icon} text-base text-emerald-400 shrink-0"></i>
+                <i class="ph-bold ${icon} text-base ${iconColor} shrink-0"></i>
                 <span class="flex-1 leading-relaxed">${message}</span>
             `;
 
@@ -1837,6 +1839,62 @@
         const transferDesc = document.getElementById('transfer-desc');
 
         // ==========================================
+        // LOCAL STORAGE PERSISTENCE (wateera_local_backup)
+        // ==========================================
+        function saveToLocalStorage() {
+            try {
+                const backupPayload = {
+                    ...buildPayloadObject(),
+                    trashItems,
+                    darkMode,
+                    currentLang,
+                    lastSelectedCategory,
+                    autoDownloadConsent,
+                    activeTimerTaskId,
+                    savedAt: new Date().toISOString()
+                };
+                localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify(backupPayload));
+            } catch (e) {
+                console.warn('LocalStorage save error:', e);
+            }
+        }
+
+        function restoreFromLocalStorage() {
+            try {
+                const raw = localStorage.getItem(LOCAL_BACKUP_KEY);
+                if (!raw) return false;
+                const parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== 'object') return false;
+
+                if (typeof parsed.darkMode === 'boolean') darkMode = parsed.darkMode;
+                if (parsed.currentLang === 'ar' || parsed.currentLang === 'en') currentLang = parsed.currentLang;
+                if (parsed.lastSelectedCategory) lastSelectedCategory = parsed.lastSelectedCategory;
+                if (typeof parsed.autoDownloadConsent === 'boolean') autoDownloadConsent = parsed.autoDownloadConsent;
+                if (Array.isArray(parsed.trashItems)) {
+                    trashItems = parsed.trashItems.map(item => {
+                        if (item && item.type === 'task' && item.data) {
+                            item.data.subtasks = Array.isArray(item.data.subtasks)
+                                ? item.data.subtasks.map(s => ({ ...s, priority: s.priority || 'medium' }))
+                                : [];
+                        } else if (item && item.type === 'schedule' && item.data) {
+                            item.data.subtasks = Array.isArray(item.data.subtasks)
+                                ? item.data.subtasks.map(s => ({ ...s, priority: s.priority || 'medium' }))
+                                : [];
+                        }
+                        return item;
+                    });
+                }
+
+                applyLoadedPayload(parsed);
+                if (parsed.activeTimerTaskId) activeTimerTaskId = parsed.activeTimerTaskId;
+                return true;
+            } catch (e) {
+                console.warn('LocalStorage restore error:', e);
+                return false;
+            }
+        }
+
+        // ==========================================
         // DUAL POINTS SYSTEM LOGIC
         // ==========================================
         function getBasePointsForPriority(priority) {
@@ -2241,7 +2299,8 @@
             if (Array.isArray(parsed.categories) && parsed.categories.length > 0) categories = parsed.categories;
             tasks = Array.isArray(parsed.tasks) ? parsed.tasks.map(tk => ({
                 ...tk,
-                basePoints: tk.basePoints || getBasePointsForPriority(tk.priority),
+                priority: tk.priority || 'medium',
+                basePoints: tk.basePoints || getBasePointsForPriority(tk.priority || 'medium'),
                 seriousFlagged: Boolean(tk.seriousFlagged),
                 subtasks: Array.isArray(tk.subtasks) ? tk.subtasks.map(s => ({ ...s, priority: s.priority || 'medium' })) : []
             })) : [];
@@ -2269,7 +2328,12 @@
         }
 
         function setSyncStatus(text, isSynced = false) {
-            if (syncStatusText) syncStatusText.textContent = text;
+            if (syncStatusText) {
+                syncStatusText.textContent = text;
+                syncStatusText.className = isSynced
+                    ? 'text-emerald-600 dark:text-emerald-400 font-extrabold'
+                    : '';
+            }
             if (syncStatusIcon) {
                 syncStatusIcon.className = isSynced
                     ? 'ph-bold ph-cloud-check text-base text-emerald-500'
@@ -2278,6 +2342,9 @@
         }
 
         async function pushCloudDataNow() {
+            // Always persist locally immediately
+            saveToLocalStorage();
+
             if (!supabaseClient || !currentUser) return;
             try {
                 const payload = buildPayloadObject();
@@ -2290,15 +2357,19 @@
                     data: payload,
                     updated_at: new Date().toISOString()
                 }, { onConflict: 'user_id' });
-                if (!error) {
-                    setSyncStatus(currentLang === 'ar' ? 'تمت المزامنة السحابية ✓' : 'Cloud Synced ✓', true);
+                if (error) {
+                    showToast(error.message, 'error');
+                } else {
+                    setSyncStatus(currentLang === 'ar' ? 'متصل بالسحابة ✓' : 'Connected to Cloud ✓', true);
                 }
             } catch (e) {
-                console.warn('Cloud sync error:', e);
+                const msg = e && e.message ? e.message : String(e);
+                showToast(msg, 'error');
             }
         }
 
         function scheduleCloudSync() {
+            saveToLocalStorage();
             if (!supabaseClient || !currentUser) return;
             clearTimeout(cloudSyncTimer);
             cloudSyncTimer = setTimeout(pushCloudDataNow, 800);
@@ -2312,9 +2383,13 @@
                     .select('data')
                     .eq('user_id', currentUser.id)
                     .single();
+                if (error && error.code !== 'PGRST116') {
+                    showToast(error.message, 'error');
+                }
                 if (!error && data && data.data) {
                     applyLoadedPayload(data.data);
-                    setSyncStatus(currentLang === 'ar' ? 'تم استرجاع بياناتك من السحابة ✓' : 'Restored from Cloud ✓', true);
+                    saveToLocalStorage();
+                    setSyncStatus(currentLang === 'ar' ? 'متصل بالسحابة ✓' : 'Connected to Cloud ✓', true);
                 }
                 if (!cloudConsentAccepted) {
                     cloudConsentModal.classList.remove('hidden');
@@ -2485,6 +2560,7 @@
                     currentUser = session.user;
                     authBtnLabel.textContent = t.authBtnSignOut;
                     authBtnIcon.className = 'ph-bold ph-sign-out text-base text-emerald-500';
+                    setSyncStatus(currentLang === 'ar' ? 'متصل بالسحابة ✓' : 'Connected to Cloud ✓', true);
                     closeAuthMethodModal();
                     await fetchCloudData();
                     fetchGlobalMessages();
@@ -3150,6 +3226,7 @@
                 row.addEventListener('click', (e) => {
                     if (e.target.closest('button') || e.target.closest('input')) return;
                     activeTimerTaskId = task.id;
+                    saveToLocalStorage();
                     renderTimerPage();
                 });
                 timerTasksList.appendChild(row);
@@ -3166,7 +3243,7 @@
                         }
                         updateStatsAndPointsUI();
                         renderTimerPage();
-                        scheduleCloudSync();
+                        pushCloudDataNow();
                         if (task.completed) showToast(translations[currentLang].toastMainDone(calculateTaskPoints(task)));
                     }
                 });
@@ -3351,7 +3428,7 @@
         schCtxTurnTask.addEventListener('click', () => {
             if (contextMenuScheduleIdx !== null && schedules[contextMenuScheduleIdx]) {
                 const sch = schedules.splice(contextMenuScheduleIdx, 1)[0];
-                tasks.unshift({ id: 'task_' + Date.now(), title: sch.title, category: lastSelectedCategory, priority: 'medium', basePoints: 20, seriousFlagged: false, forToday: true, completed: sch.completed, completedAt: sch.completedAt || null, subtasks: (sch.subtasks || []).map(sub => ({ id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), title: sub.title, completed: sub.completed, completedAt: sub.completedAt || null })) });
+                tasks.unshift({ id: 'task_' + Date.now(), title: sch.title, category: lastSelectedCategory, priority: 'medium', basePoints: 20, seriousFlagged: false, forToday: true, completed: sch.completed, completedAt: sch.completedAt || null, subtasks: (sch.subtasks || []).map(sub => ({ id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), title: sub.title, priority: sub.priority || 'medium', completed: sub.completed, completedAt: sub.completedAt || null })) });
                 updateStatsAndPointsUI(); scheduleCloudSync();
                 if (currentActiveView === 'today') renderTodayPage(); else renderSchedulesPage();
                 showToast(currentLang === 'ar' ? 'تم تحويل الجدول إلى مهمة ✅' : 'Turned into Task ✅');
@@ -3362,7 +3439,7 @@
         schCtxCloneTask.addEventListener('click', () => {
             if (contextMenuScheduleIdx !== null && schedules[contextMenuScheduleIdx]) {
                 const sch = schedules[contextMenuScheduleIdx];
-                tasks.unshift({ id: 'task_' + Date.now(), title: sch.title, category: lastSelectedCategory, priority: 'medium', basePoints: 20, seriousFlagged: false, forToday: true, completed: false, completedAt: null, subtasks: (sch.subtasks || []).map(sub => ({ id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), title: sub.title, completed: false, completedAt: null })) });
+                tasks.unshift({ id: 'task_' + Date.now(), title: sch.title, category: lastSelectedCategory, priority: 'medium', basePoints: 20, seriousFlagged: false, forToday: true, completed: false, completedAt: null, subtasks: (sch.subtasks || []).map(sub => ({ id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), title: sub.title, priority: sub.priority || 'medium', completed: false, completedAt: null })) });
                 updateStatsAndPointsUI(); scheduleCloudSync();
                 if (currentActiveView === 'today') renderTodayPage(); else renderSchedulesPage();
                 showToast(currentLang === 'ar' ? 'تم نسخ الجدول كمهمة 📋' : 'Cloned as Task 📋');
@@ -3443,6 +3520,7 @@
         }
 
         window.addEventListener('beforeunload', () => {
+            saveToLocalStorage();
             if (supabaseClient && currentUser) pushCloudDataNow();
         });
 
@@ -3523,7 +3601,7 @@
             if (!titleVal) { showToast(translations[currentLang].toastEmptyTitleErr, 'error'); return; }
             const pri = taskPrioritySelect.value;
             tasks.unshift({ id: 'task_' + Date.now() + Math.random().toString(36).substr(2, 4), title: titleVal, category: lastSelectedCategory, priority: pri, basePoints: getBasePointsForPriority(pri), seriousFlagged: false, forToday: true, completed: false, completedAt: null, subtasks: [] });
-            taskTitleInput.value = ''; updateStatsAndPointsUI(); renderTasks(); scheduleCloudSync(); showToast(translations[currentLang].toastTaskAdded);
+            taskTitleInput.value = ''; updateStatsAndPointsUI(); renderTasks(); pushCloudDataNow(); showToast(translations[currentLang].toastTaskAdded);
         });
 
         todayAddTaskForm.addEventListener('submit', (e) => {
@@ -3532,7 +3610,7 @@
             if (!titleVal) { showToast(translations[currentLang].toastEmptyTitleErr, 'error'); return; }
             const pri = todayTaskPriority.value;
             tasks.unshift({ id: 'task_' + Date.now() + Math.random().toString(36).substr(2, 4), title: titleVal, category: todayTaskCategory.value || lastSelectedCategory, priority: pri, basePoints: getBasePointsForPriority(pri), seriousFlagged: false, forToday: true, completed: false, completedAt: null, subtasks: [] });
-            todayTaskTitle.value = ''; updateStatsAndPointsUI(); renderTodayPage(); scheduleCloudSync(); showToast(translations[currentLang].toastTaskAdded);
+            todayTaskTitle.value = ''; updateStatsAndPointsUI(); renderTodayPage(); pushCloudDataNow(); showToast(translations[currentLang].toastTaskAdded);
         });
 
         // ==========================================
@@ -3540,149 +3618,108 @@
         // ==========================================
         settingsToggleBtn.addEventListener('click', (e) => { e.stopPropagation(); settingsDropdown.classList.toggle('hidden'); calendarDropdown.classList.add('hidden'); messagesDropdown.classList.add('hidden'); });
         function applyTheme() { document.documentElement.classList.toggle('dark', darkMode); settingThemeBtn.textContent = darkMode ? translations[currentLang].themeLightText : translations[currentLang].themeDarkText; }
-        settingThemeBtn.addEventListener('click', () => { darkMode = !darkMode; applyTheme(); });
-        function updateConsentSettingsUI() {
-            settingConsentAllow.className = autoDownloadConsent ? "py-1.5 rounded-lg text-xs font-bold transition bg-primary-600 text-white shadow-xs" : "py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-300";
-            settingConsentDeny.className = !autoDownloadConsent ? "py-1.5 rounded-lg text-xs font-bold transition bg-red-600 text-white shadow-xs" : "py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-300";
+        settingThemeBtn.addEventListener('click', () => { darkMode = !darkMode; applyTheme(); saveToLocalStorage(); });
+
+        function applyConsentButtonsUI() {
+            if (autoDownloadConsent) {
+                settingConsentAllow.className = "py-1.5 rounded-lg text-xs font-bold transition bg-primary-600 text-white shadow-xs";
+                settingConsentDeny.className = "py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-300";
+            } else {
+                settingConsentDeny.className = "py-1.5 rounded-lg text-xs font-bold transition bg-primary-600 text-white shadow-xs";
+                settingConsentAllow.className = "py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-300";
+            }
         }
-        settingConsentAllow.addEventListener('click', () => { autoDownloadConsent = true; updateConsentSettingsUI(); });
-        settingConsentDeny.addEventListener('click', () => { autoDownloadConsent = false; updateConsentSettingsUI(); });
+        settingConsentAllow.addEventListener('click', () => { autoDownloadConsent = true; applyConsentButtonsUI(); saveToLocalStorage(); showToast(currentLang === 'ar' ? 'تم تفعيل التحميل التلقائي' : 'Auto-download enabled'); });
+        settingConsentDeny.addEventListener('click', () => { autoDownloadConsent = false; applyConsentButtonsUI(); saveToLocalStorage(); showToast(currentLang === 'ar' ? 'تم منع التحميل التلقائي' : 'Auto-download disabled'); });
 
         function applyLanguage() {
             const t = translations[currentLang];
             document.documentElement.lang = currentLang;
             document.documentElement.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
-            document.getElementById('app-title').textContent = t.appTitle;
-            document.getElementById('app-subtitle').textContent = t.appSubtitle;
-            document.getElementById('header-points-lbl').textContent = t.headerPointsLbl;
-            document.getElementById('stat-points-label').textContent = t.statPointsLabel;
-            document.getElementById('stat-weekly-label').textContent = t.statWeeklyLabel;
-            document.getElementById('stat-total-label').textContent = t.totalLabel;
-            document.getElementById('stat-completed-label').textContent = t.completedLabel;
-            authGoogleBtn.title = currentUser ? t.authBtnSignOut : t.authBtnSignIn;
+
+            const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+            setText('app-title', t.appTitle); setText('app-subtitle', t.appSubtitle); setText('header-points-lbl', t.headerPointsLbl);
+            setText('stat-points-label', t.statPointsLabel); setText('stat-weekly-label', t.statWeeklyLabel); setText('stat-total-label', t.totalLabel); setText('stat-completed-label', t.completedLabel);
+            setText('sidebar-stats-title', t.sidebarStatsTitle); setText('sidebar-tools-title', t.sidebarToolsTitle);
+            setText('sidebar-today-lbl', t.sidebarTodayLbl); setText('sidebar-tasks-lbl', t.sidebarTasksLbl);
+            setText('sidebar-preview-report-lbl', t.sidebarPreviewReportLbl); setText('sidebar-schedules-lbl', t.sidebarSchedulesLbl);
+            setText('sidebar-timer-lbl', t.sidebarTimerLbl); setText('sidebar-store-lbl', t.sidebarStoreLbl);
+            setText('sidebar-leaderboard-lbl', t.sidebarLeaderboardLbl); setText('sidebar-me-lbl', t.sidebarMeLbl); setText('sidebar-trash-lbl', t.sidebarTrashLbl);
+            setText('today-page-title', t.todayPageTitle); setText('today-page-subtitle', t.todayPageSubtitle);
+            setText('today-quick-add-title', t.todayQuickAddTitle); setText('today-add-btn-lbl', t.todayAddBtnLbl);
+            setText('today-tasks-section-lbl', t.todayTasksSectionLbl); setText('today-schedules-section-lbl', t.todaySchedulesSectionLbl);
+            setText('timer-page-title', t.timerPageTitle); setText('timer-page-subtitle', t.timerPageSubtitle);
+            setText('serious-mode-lbl', t.seriousModeLbl); setText('serious-mode-sub', t.seriousModeSub);
+            setText('pomo-start-lbl', pomoRunning ? t.pomoPause : t.pomoStart); setText('pomo-reset-lbl', t.pomoReset);
+            setText('timer-queue-title', t.timerQueueTitle); setText('timer-queue-hint', t.timerQueueHint); setText('timer-empty-text', t.timerEmptyText);
+            setText('store-page-title', t.storePageTitle); setText('store-page-subtitle', t.storePageSubtitle); setText('store-balance-label', t.storeBalanceLabel);
+            setText('store-icons-title', t.storeIconsTitle); setText('store-fonts-title', t.storeFontsTitle); setText('store-themes-title', t.storeThemesTitle);
+            setText('lb-page-title', t.lbPageTitle); setText('lb-countdown-label', t.lbCountdownLabel);
+            setText('me-page-subtitle', t.mePageSubtitle); setText('me-nickname-label', t.meNicknameLabel); setText('meSaveBtnLbl', t.meSaveBtnLbl);
+            setText('meIconPickerLabel', t.meIconPickerLabel); setText('meUploadAvatarLbl', t.meUploadAvatarLbl); setText('meRemoveAvatarLbl', t.meRemoveAvatarLbl);
+            setText('mePriorityAnalysisTitle', t.mePriorityAnalysisTitle); setText('meSchedulesAnalysisTitle', t.meSchedulesAnalysisTitle);
+            setText('trash-page-title', t.trashPageTitle); setText('trash-page-desc', t.trashPageDesc); setText('emptyTrashBtnLbl', t.emptyTrashBtnLbl);
+            setText('trash-empty-title', t.trashEmptyTitle); setText('trash-empty-desc', t.trashEmptyDesc);
+            setText('ctx-add-timer-lbl', t.ctxAddTimerLbl); setText('ctx-clone-task-lbl', t.ctxCloneTaskLbl); setText('ctx-clone-schedule-lbl', t.ctxCloneScheduleLbl); setText('ctx-convert-lbl', t.ctxConvertLbl); setText('ctx-delete-lbl', t.ctxDeleteLbl);
+            setText('sch-ctx-turn-task-lbl', t.schCtxTurnTaskLbl); setText('sch-ctx-clone-task-lbl', t.schCtxCloneTaskLbl); setText('sch-ctx-clone-schedule-lbl', t.schCtxCloneScheduleLbl); setText('sch-ctx-delete-lbl', t.schCtxDeleteLbl);
+            setText('header-calendar-lbl', t.headerCalendarLbl); setText('btn-settings-label', t.settingsBtn); setText('btn-download-label', t.downloadBtn); setText('btn-upload-label', t.uploadBtn);
+            setText('schedules-page-title', t.schedulesPageTitle); setText('schedules-page-desc', t.schedulesPageDesc);
+            setText('new-schedule-name-lbl', t.newScheduleNameLbl); setText('new-schedule-days-lbl', t.newScheduleDaysLbl); setText('add-schedule-btn', t.addScheduleBtn);
+            setText('schedules-empty-title', t.schedulesEmptyTitle); setText('schedules-empty-desc', t.schedulesEmptyDesc);
+            setText('report-modal-title', t.reportModalTitle); setText('report-modal-subtitle', t.reportModalSubtitle);
+            setText('copy-report-label', t.copyReportBtn); setText('download-report-label', t.downloadReportBtn);
+            setText('settings-menu-title', t.settingsMenuTitle); setText('setting-theme-label', t.settingThemeLabel); setText('setting-lang-label', t.settingLangLabel);
+            setText('setting-lang-btn', t.langSwitchText); setText('setting-save-label', t.settingSaveLabel);
+            setText('setting-consent-allow', t.consentAllowBtn); setText('setting-consent-deny', t.consentDenyBtn);
+            setText('add-section-title', t.addSectionTitle); setText('btn-add-task', t.btnAddTask);
+            setText('empty-title', t.emptyTitle); setText('empty-desc', t.emptyDesc);
+            setText('cat-modal-title', t.catModalTitle); setText('cat-icon-label', t.catIconLabel); setText('cat-name-label', t.catNameLabel);
+            setText('cancel-cat-btn', t.cancelBtn); setText('save-cat-btn', t.saveCatBtn);
+            setText('del-modal-title', t.delModalTitle); setText('del-modal-desc', t.delModalDesc); setText('confirm-delete', t.confirmDelBtn);
+            setText('dl-confirm-title', t.dlConfirmTitle); setText('dl-confirm-desc', t.dlConfirmDesc); setText('proceed-dl-confirm', t.proceedDlBtn);
+
+            setText('auth-modal-title', t.authModalTitle); setText('modal-google-login-lbl', t.authContinueGoogle); setText('auth-modal-or-lbl', t.authModalOr);
+            setText('auth-email-section-title', t.authEmailSectionTitle); setText('auth-email-label', t.authEmailLabel); setText('auth-password-label', t.authPasswordLabel);
+            setText('modal-email-signin-lbl', t.authSignInBtn); setText('modal-email-signup-lbl', t.authSignUpBtn);
             authBtnLabel.textContent = currentUser ? t.authBtnSignOut : t.authBtnSignIn;
-            document.getElementById('auth-modal-title').textContent = t.authModalTitle;
-            document.getElementById('modal-google-login-lbl').textContent = t.authContinueGoogle;
-            document.getElementById('auth-modal-or-lbl').textContent = t.authModalOr;
-            document.getElementById('auth-email-section-title').querySelector('span').textContent = t.authEmailSectionTitle;
-            document.getElementById('auth-email-label').textContent = t.authEmailLabel;
-            document.getElementById('auth-password-label').textContent = t.authPasswordLabel;
-            document.getElementById('modal-email-signin-lbl').textContent = t.authSignInBtn;
-            document.getElementById('modal-email-signup-lbl').textContent = t.authSignUpBtn;
-            document.getElementById('sidebar-stats-title').textContent = t.sidebarStatsTitle;
-            document.getElementById('sidebar-tools-title').textContent = t.sidebarToolsTitle;
-            document.getElementById('sidebar-today-lbl').textContent = t.sidebarTodayLbl;
-            document.getElementById('sidebar-tasks-lbl').textContent = t.sidebarTasksLbl;
-            document.getElementById('sidebar-schedules-lbl').textContent = t.sidebarSchedulesLbl;
-            document.getElementById('sidebar-timer-lbl').textContent = t.sidebarTimerLbl;
-            document.getElementById('sidebar-store-lbl').textContent = t.sidebarStoreLbl;
-            document.getElementById('sidebar-leaderboard-lbl').textContent = t.sidebarLeaderboardLbl;
-            document.getElementById('sidebar-me-lbl').textContent = t.sidebarMeLbl;
-            document.getElementById('sidebar-trash-lbl').textContent = t.sidebarTrashLbl;
-            document.getElementById('sidebar-preview-report-lbl').textContent = t.sidebarPreviewReportLbl;
-            document.getElementById('today-page-title').querySelector('span').textContent = t.todayPageTitle;
-            document.getElementById('today-page-subtitle').textContent = t.todayPageSubtitle;
-            document.getElementById('today-quick-add-title').querySelector('span').textContent = t.todayQuickAddTitle;
-            document.getElementById('today-add-btn-lbl').textContent = t.todayAddBtnLbl;
-            document.getElementById('today-tasks-section-lbl').querySelector('span').textContent = t.todayTasksSectionLbl;
-            document.getElementById('today-schedules-section-lbl').querySelector('span').textContent = t.todaySchedulesSectionLbl;
-            document.getElementById('timer-page-title').querySelector('span').textContent = t.timerPageTitle;
-            document.getElementById('timer-page-subtitle').textContent = t.timerPageSubtitle;
-            document.getElementById('serious-mode-lbl').textContent = t.seriousModeLbl;
-            document.getElementById('serious-mode-sub').textContent = t.seriousModeSub;
-            pomoStartLbl.textContent = pomoRunning ? t.pomoPause : t.pomoStart;
-            document.getElementById('pomo-reset-lbl').textContent = t.pomoReset;
-            document.getElementById('timer-queue-title').querySelector('span').textContent = t.timerQueueTitle;
-            document.getElementById('timer-queue-hint').textContent = t.timerQueueHint;
-            document.getElementById('timer-empty-text').textContent = t.timerEmptyText;
-            document.getElementById('store-page-title').querySelector('span').textContent = t.storePageTitle;
-            document.getElementById('store-page-subtitle').textContent = t.storePageSubtitle;
-            document.getElementById('store-balance-label').textContent = t.storeBalanceLabel;
-            document.getElementById('store-icons-title').querySelector('span').textContent = t.storeIconsTitle;
-            document.getElementById('store-fonts-title').querySelector('span').textContent = t.storeFontsTitle;
-            document.getElementById('store-themes-title').querySelector('span').textContent = t.storeThemesTitle;
-            document.getElementById('lb-page-title').querySelector('span').textContent = t.lbPageTitle;
-            document.getElementById('lb-countdown-label').textContent = t.lbCountdownLabel;
-            document.getElementById('me-page-subtitle').textContent = t.mePageSubtitle;
-            document.getElementById('me-nickname-label').textContent = t.meNicknameLabel;
-            document.getElementById('me-nickname-input').placeholder = t.meNicknamePlaceholder;
-            document.getElementById('me-save-btn-lbl').textContent = t.meSaveBtnLbl;
-            document.getElementById('me-icon-picker-label').textContent = t.meIconPickerLabel;
-            document.getElementById('me-upload-avatar-lbl').textContent = t.meUploadAvatarLbl;
-            document.getElementById('me-remove-avatar-lbl').textContent = t.meRemoveAvatarLbl;
-            document.getElementById('me-priority-analysis-title').querySelector('span').textContent = t.mePriorityAnalysisTitle;
-            document.getElementById('me-schedules-analysis-title').querySelector('span').textContent = t.meSchedulesAnalysisTitle;
-            document.getElementById('trash-page-title').querySelector('span').textContent = t.trashPageTitle;
-            document.getElementById('trash-page-desc').textContent = t.trashPageDesc;
-            document.getElementById('empty-trash-btn-lbl').textContent = t.emptyTrashBtnLbl;
-            document.getElementById('trash-empty-title').textContent = t.trashEmptyTitle;
-            document.getElementById('trash-empty-desc').textContent = t.trashEmptyDesc;
-            document.getElementById('ctx-add-timer-lbl').textContent = t.ctxAddTimerLbl;
-            document.getElementById('ctx-clone-task-lbl').textContent = t.ctxCloneTaskLbl;
-            document.getElementById('ctx-clone-schedule-lbl').textContent = t.ctxCloneScheduleLbl;
-            document.getElementById('ctx-convert-lbl').textContent = t.ctxConvertLbl;
-            document.getElementById('ctx-delete-lbl').textContent = t.ctxDeleteLbl;
-            document.getElementById('sch-ctx-turn-task-lbl').textContent = t.schCtxTurnTaskLbl;
-            document.getElementById('sch-ctx-clone-task-lbl').textContent = t.schCtxCloneTaskLbl;
-            document.getElementById('sch-ctx-clone-schedule-lbl').textContent = t.schCtxCloneScheduleLbl;
-            document.getElementById('sch-ctx-delete-lbl').textContent = t.schCtxDeleteLbl;
-            document.getElementById('header-calendar-lbl').textContent = t.headerCalendarLbl;
-            document.getElementById('btn-download-label').textContent = t.downloadBtn;
-            document.getElementById('btn-upload-label').textContent = t.uploadBtn;
-            document.getElementById('btn-settings-label').textContent = t.settingsBtn;
-            taskSearchInput.placeholder = t.searchPlaceholder;
-            document.getElementById('schedules-page-title').querySelector('span').textContent = t.schedulesPageTitle;
-            document.getElementById('schedules-page-desc').textContent = t.schedulesPageDesc;
-            document.getElementById('new-schedule-name-lbl').textContent = t.newScheduleNameLbl;
-            newScheduleInput.placeholder = t.newSchedulePlaceholder;
-            document.getElementById('new-schedule-days-lbl').textContent = t.newScheduleDaysLbl;
-            document.getElementById('add-schedule-btn').querySelector('span').textContent = t.addScheduleBtn;
-            document.getElementById('schedules-empty-title').textContent = t.schedulesEmptyTitle;
-            document.getElementById('schedules-empty-desc').textContent = t.schedulesEmptyDesc;
-            document.getElementById('report-modal-title').textContent = t.reportModalTitle;
-            document.getElementById('report-modal-subtitle').textContent = t.reportModalSubtitle;
-            document.getElementById('copy-report-label').textContent = t.copyReportBtn;
-            document.getElementById('download-report-label').textContent = t.downloadReportBtn;
-            document.getElementById('settings-menu-title').querySelector('span').textContent = t.settingsMenuTitle;
-            document.getElementById('setting-theme-label').querySelector('span').textContent = t.settingThemeLabel;
-            document.getElementById('setting-lang-label').querySelector('span').textContent = t.settingLangLabel;
-            settingLangBtn.textContent = t.langSwitchText;
-            document.getElementById('setting-save-label').querySelector('span').textContent = t.settingSaveLabel;
-            settingConsentAllow.textContent = t.consentAllowBtn;
-            settingConsentDeny.textContent = t.consentDenyBtn;
-            document.getElementById('add-section-title').querySelector('span').textContent = t.addSectionTitle;
+
             taskTitleInput.placeholder = t.taskInputPlaceholder;
-            taskPrioritySelect.options[0].textContent = t.priorityHighOpt;
-            taskPrioritySelect.options[1].textContent = t.priorityMediumOpt;
-            taskPrioritySelect.options[2].textContent = t.priorityLowOpt;
-            document.getElementById('btn-add-task').textContent = t.btnAddTask;
+            todayTaskTitle.placeholder = t.taskInputPlaceholder;
+            taskSearchInput.placeholder = t.searchPlaceholder;
+            newScheduleInput.placeholder = t.newSchedulePlaceholder;
+            newCatName.placeholder = t.catNamePlaceholder;
+            meNicknameInput.placeholder = t.meNicknamePlaceholder;
 
-            const filterLabels = [t.filterAll, t.filterActive, t.filterCompleted];
-            filterBtns.forEach((btn, idx) => { btn.textContent = filterLabels[idx]; });
+            [taskPrioritySelect, todayTaskPriority].forEach(sel => {
+                if (!sel) return;
+                sel.options[0].textContent = t.priorityHighOpt;
+                sel.options[1].textContent = t.priorityMediumOpt;
+                sel.options[2].textContent = t.priorityLowOpt;
+            });
 
-            document.getElementById('empty-title').textContent = t.emptyTitle;
-            document.getElementById('empty-desc').textContent = t.emptyDesc;
+            filterBtns.forEach(btn => {
+                if (btn.dataset.filter === 'all') btn.textContent = t.filterAll;
+                if (btn.dataset.filter === 'active') btn.textContent = t.filterActive;
+                if (btn.dataset.filter === 'completed') btn.textContent = t.filterCompleted;
+            });
 
-            applyTheme();
-            renderCategoryOptions(lastSelectedCategory);
-            switchActiveView(currentActiveView);
+            applyTheme(); applyConsentButtonsUI(); renderCategoryOptions(lastSelectedCategory); switchActiveView(currentActiveView);
         }
 
-        settingLangBtn.addEventListener('click', () => { currentLang = currentLang === 'ar' ? 'en' : 'ar'; applyLanguage(); });
+        settingLangBtn.addEventListener('click', () => { currentLang = currentLang === 'ar' ? 'en' : 'ar'; applyLanguage(); saveToLocalStorage(); });
 
         // ==========================================
-        // TASK CARD RENDERING & ACTIONS
+        // TASK CARDS, TODAY VIEW & TRASH VIEW
         // ==========================================
         function getPriorityBadge(priority) {
             const t = translations[currentLang];
-            if (priority === 'high') return `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300">🔴 ${t.badgeHigh}</span>`;
-            if (priority === 'low') return `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">🟢 ${t.badgeLow}</span>`;
-            return `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300">🟡 ${t.badgeMedium}</span>`;
+            if (priority === 'high') return { text: t.badgeHigh, cls: 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300' };
+            if (priority === 'low') return { text: t.badgeLow, cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300' };
+            return { text: t.badgeMedium, cls: 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300' };
         }
 
-        function getCategoryBadge(catVal) {
-            const found = categories.find(c => c.value === catVal);
-            return `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">${found ? getCategoryDisplayName(found) : escapeHTML(catVal)}</span>`;
+        function escapeHTML(str) {
+            return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
         }
 
         function openTaskContextMenu(x, y, taskId) {
@@ -3690,108 +3727,184 @@
             scheduleContextMenu.classList.add('hidden');
             taskContextMenu.classList.remove('hidden');
             taskContextMenu.style.left = `${Math.max(10, Math.min(x, window.innerWidth - 235))}px`;
-            taskContextMenu.style.top = `${Math.max(10, Math.min(y, window.innerHeight - 230))}px`;
+            taskContextMenu.style.top = `${Math.max(10, Math.min(y, window.innerHeight - 210))}px`;
         }
 
-        function createTaskCardElement(task, isTodayContext = false) {
+        ctxAddTimer.addEventListener('click', () => { if (contextMenuTaskId) addTaskToTimerQueue(contextMenuTaskId); taskContextMenu.classList.add('hidden'); contextMenuTaskId = null; });
+        ctxCloneTask.addEventListener('click', () => {
+            if (!contextMenuTaskId) return;
+            const src = tasks.find(t => t.id === contextMenuTaskId);
+            if (src) {
+                tasks.unshift({ ...src, id: 'task_' + Date.now() + Math.random().toString(36).substr(2, 4), completed: false, completedAt: null, subtasks: (src.subtasks || []).map(s => ({ ...s, id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), completed: false, completedAt: null })) });
+                updateStatsAndPointsUI(); scheduleCloudSync();
+                if (currentActiveView === 'today') renderTodayPage(); else renderTasks();
+                showToast(currentLang === 'ar' ? 'تم نسخ المهمة 📋' : 'Cloned as Task 📋');
+            }
+            taskContextMenu.classList.add('hidden'); contextMenuTaskId = null;
+        });
+        ctxCloneSchedule.addEventListener('click', () => {
+            if (!contextMenuTaskId) return;
+            const src = tasks.find(t => t.id === contextMenuTaskId);
+            if (src) {
+                schedules.unshift({ id: 'sch_' + Date.now(), title: src.title, days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null, subtasks: (src.subtasks || []).map(s => ({ id: 'ssch_' + Date.now() + Math.random().toString(36).substr(2, 4), title: s.title, priority: s.priority || 'medium', days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null })) });
+                scheduleCloudSync();
+                if (currentActiveView === 'today') renderTodayPage();
+                showToast(currentLang === 'ar' ? 'تم نسخ المهمة كجدول 📅' : 'Cloned as Schedule 📅');
+            }
+            taskContextMenu.classList.add('hidden'); contextMenuTaskId = null;
+        });
+        ctxConvertSchedule.addEventListener('click', () => {
+            if (!contextMenuTaskId) return;
+            const idx = tasks.findIndex(t => t.id === contextMenuTaskId);
+            if (idx !== -1) {
+                const src = tasks.splice(idx, 1)[0];
+                schedules.unshift({ id: 'sch_' + Date.now(), title: src.title, days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null, subtasks: (src.subtasks || []).map(s => ({ id: 'ssch_' + Date.now() + Math.random().toString(36).substr(2, 4), title: s.title, priority: s.priority || 'medium', days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null })) });
+                timerQueueIds = timerQueueIds.filter(id => id !== src.id);
+                updateStatsAndPointsUI(); scheduleCloudSync();
+                if (currentActiveView === 'today') renderTodayPage(); else renderTasks();
+                showToast(currentLang === 'ar' ? 'تم تحويل المهمة إلى جدول 📅' : 'Converted to Schedule 📅');
+            }
+            taskContextMenu.classList.add('hidden'); contextMenuTaskId = null;
+        });
+        ctxDeleteTask.addEventListener('click', () => { if (contextMenuTaskId) { taskToDeleteId = contextMenuTaskId; deleteModal.classList.remove('hidden'); deleteModal.classList.add('flex'); } taskContextMenu.classList.add('hidden'); contextMenuTaskId = null; });
+
+        function buildTaskCardElement(task, isTodayContext = false) {
             const t = translations[currentLang];
-            const subtasks = task.subtasks || [];
-            const totalSubs = subtasks.length;
-            const completedSubs = subtasks.filter(s => s.completed).length;
-            const percent = totalSubs > 0 ? Math.round((completedSubs / totalSubs) * 100) : (task.completed ? 100 : 0);
-            const isAnimated = !task.completed && (completedSubs > 0 || percent > 0);
+            const pri = task.priority || 'medium';
+            const badge = getPriorityBadge(pri);
+            const catObj = categories.find(c => c.value === task.category) || { icon: '📌', labelAr: task.category, labelEn: task.category };
+            const totalSub = task.subtasks ? task.subtasks.length : 0;
+            const doneSub = task.subtasks ? task.subtasks.filter(s => s.completed).length : 0;
+            const pct = totalSub > 0 ? Math.round((doneSub / totalSub) * 100) : (task.completed ? 100 : 0);
             const pts = calculateTaskPoints(task);
 
             const card = document.createElement('div');
-            card.className = `task-card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm ${task.completed ? 'opacity-80' : ''}`;
+            card.className = `task-card bg-white dark:bg-slate-900 border rounded-2xl p-4 sm:p-5 shadow-sm transition-colors ${
+                task.seriousFlagged ? 'border-rose-300 dark:border-rose-800/80' : 'border-slate-200 dark:border-slate-800'
+            } ${task.completed ? 'opacity-80' : ''}`;
             card.addEventListener('contextmenu', (e) => { e.preventDefault(); openTaskContextMenu(e.clientX, e.clientY, task.id); });
 
             let subtasksHTML = '';
-            if (totalSubs === 0) {
-                subtasksHTML = `<p class="text-xs text-slate-400 dark:text-slate-500 py-2 text-center italic">${t.noSubtasksMsg}</p>`;
-            } else {
-                subtasksHTML = subtasks.map(sub => `
-                    <div class="flex items-center justify-between gap-2 py-2 px-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 group">
-                        <div class="flex items-center gap-2.5 flex-1 min-w-0">
-                            <input type="checkbox" ${sub.completed ? 'checked' : ''} data-task-id="${task.id}" data-sub-id="${sub.id}" class="subtask-checkbox w-4 h-4 cursor-pointer">
-                            <div class="min-w-0 flex-1">
-                                <span class="text-xs sm:text-sm block truncate ${sub.completed ? 'line-through text-slate-400 dark:text-slate-500' : 'text-slate-700 dark:text-slate-200 font-medium'}">${escapeHTML(sub.title)}</span>
-                                ${sub.completed && sub.completedAt ? `<span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium block">${t.completedAtPrefix} ${getLocalizedTimestamp(sub.completedAt)}</span>` : ''}
+            if (totalSub > 0) {
+                subtasksHTML = `<div class="space-y-2 mt-3">` + task.subtasks.map(sub => {
+                    const subPri = sub.priority || 'medium';
+                    return `
+                        <div class="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2.5 rounded-xl border border-slate-200/70 dark:border-slate-700/70">
+                            <div class="flex items-center gap-3 flex-1 min-w-0">
+                                <input type="checkbox" ${sub.completed ? 'checked' : ''} data-task-id="${task.id}" data-sub-id="${sub.id}" class="subtask-checkbox w-4 h-4 cursor-pointer">
+                                <span class="text-xs sm:text-sm font-medium truncate ${sub.completed ? 'line-through text-slate-400' : 'text-slate-700 dark:text-slate-200'}">${escapeHTML(sub.title)}</span>
+                            </div>
+                            <div class="flex items-center gap-1.5 shrink-0">
+                                <select data-task-id="${task.id}" data-sub-id="${sub.id}" class="edit-subtask-priority px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-bold outline-none cursor-pointer">
+                                    <option value="high" ${subPri === 'high' ? 'selected' : ''}>${t.priorityHighOpt}</option>
+                                    <option value="medium" ${subPri === 'medium' ? 'selected' : ''}>${t.priorityMediumOpt}</option>
+                                    <option value="low" ${subPri === 'low' ? 'selected' : ''}>${t.priorityLowOpt}</option>
+                                </select>
+                                <button type="button" data-task-id="${task.id}" data-sub-id="${sub.id}" class="edit-subtask-btn text-slate-400 hover:text-primary-600 p-1 rounded transition"><i class="ph-bold ph-pencil-simple text-sm"></i></button>
+                                <button type="button" data-task-id="${task.id}" data-sub-id="${sub.id}" class="delete-subtask-btn text-slate-400 hover:text-red-500 p-1 rounded transition"><i class="ph-bold ph-x text-sm"></i></button>
                             </div>
                         </div>
-                        <div class="flex items-center gap-1 shrink-0">
-                            <button type="button" data-task-id="${task.id}" data-sub-id="${sub.id}" class="edit-subtask-btn text-slate-400 hover:text-primary-600 p-1 rounded transition"><i class="ph-bold ph-pencil-simple text-xs"></i></button>
-                            <button type="button" data-task-id="${task.id}" data-sub-id="${sub.id}" class="delete-subtask-btn text-slate-400 hover:text-red-500 p-1 rounded transition"><i class="ph-bold ph-x text-xs"></i></button>
-                        </div>
-                    </div>
-                `).join('');
+                    `;
+                }).join('') + `</div>`;
+            } else {
+                subtasksHTML = `<p class="text-xs text-slate-400 dark:text-slate-500 italic mt-2">${t.noSubtasksMsg}</p>`;
             }
 
             card.innerHTML = `
-                <div class="flex items-start justify-between gap-3 mb-3">
+                <div class="flex items-start justify-between gap-3">
                     <div class="flex items-start gap-3 flex-1 min-w-0">
                         <input type="checkbox" ${task.completed ? 'checked' : ''} data-task-id="${task.id}" class="main-task-checkbox mt-1 w-5 h-5 cursor-pointer">
                         <div class="flex-1 min-w-0">
-                            <div class="flex items-center gap-2">
-                                <h3 class="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white break-words ${task.completed ? 'line-through text-slate-400 dark:text-slate-500' : ''}">${escapeHTML(task.title)}</h3>
-                                <button type="button" data-task-id="${task.id}" class="edit-main-task-btn text-slate-400 hover:text-primary-600 p-1 rounded-lg transition shrink-0"><i class="ph-bold ph-pencil-simple text-sm"></i></button>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <h3 class="font-bold text-sm sm:text-base text-slate-900 dark:text-white ${task.completed ? 'line-through text-slate-400' : ''}">${escapeHTML(task.title)}</h3>
+                                <button type="button" data-task-id="${task.id}" class="edit-main-task-btn text-slate-400 hover:text-primary-600 p-1 rounded-lg transition"><i class="ph-bold ph-pencil-simple text-sm"></i></button>
+                                <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${badge.cls}">${badge.text}</span>
+                                <select data-task-id="${task.id}" title="${currentLang === 'ar' ? 'تغيير الأولوية' : 'Change Priority'}" class="edit-main-task-priority px-2 py-0.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[10px] font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer">
+                                    <option value="high" ${pri === 'high' ? 'selected' : ''}>${t.priorityHighOpt}</option>
+                                    <option value="medium" ${pri === 'medium' ? 'selected' : ''}>${t.priorityMediumOpt}</option>
+                                    <option value="low" ${pri === 'low' ? 'selected' : ''}>${t.priorityLowOpt}</option>
+                                </select>
+                                <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">${getCategoryDisplayName(catObj)}</span>
+                                <span class="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${task.seriousFlagged ? 'bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300' : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'}">🏆 ${pts} ${currentLang === 'ar' ? 'نقطة' : 'pts'} ${task.seriousFlagged ? '(2x 🔥)' : ''}</span>
                             </div>
-                            <div class="flex items-center flex-wrap gap-1.5 mt-1.5">
-                                ${getCategoryBadge(task.category)}
-                                ${getPriorityBadge(task.priority)}
-                                <span class="px-2.5 py-0.5 rounded-full text-xs font-extrabold ${task.seriousFlagged ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'}">🏆 +${pts} ${currentLang === 'ar' ? 'نقطة' : 'pts'} ${task.seriousFlagged ? '🔥2x' : ''}</span>
-                            </div>
-                            ${task.completed && task.completedAt ? `<p class="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium mt-1.5">${t.completedAtPrefix} ${getLocalizedTimestamp(task.completedAt)}</p>` : ''}
                         </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                         <button type="button" data-task-id="${task.id}" class="task-ctx-trigger text-slate-500 hover:text-primary-600 p-2 rounded-xl transition"><i class="ph-bold ph-dots-three-vertical text-base"></i></button>
-                        <button type="button" data-task-id="${task.id}" class="delete-task-btn text-slate-400 hover:text-red-600 p-2 rounded-xl transition"><i class="ph-bold ph-trash text-base"></i></button>
+                        <button type="button" data-task-id="${task.id}" class="delete-main-task-btn text-slate-400 hover:text-red-500 p-2 rounded-xl transition"><i class="ph-bold ph-trash text-base"></i></button>
                     </div>
                 </div>
-                <div class="mb-3">
-                    <div class="flex items-center justify-between text-xs font-bold mb-1.5">
-                        <span class="text-slate-500 dark:text-slate-400">${t.progressText(completedSubs, totalSubs)}</span>
-                        <span class="text-primary-600 dark:text-primary-400">${percent}%</span>
+                <div class="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <div class="flex items-center justify-between text-xs mb-1.5">
+                        <span class="font-bold text-slate-600 dark:text-slate-400">${t.progressText(doneSub, totalSub)}</span>
+                        <span class="font-extrabold text-primary-600 dark:text-primary-400">${pct}%</span>
                     </div>
                     <div class="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-2.5 overflow-hidden">
-                        <div class="bg-primary-600 h-full rounded-full ${isAnimated ? 'progress-bar-animated' : ''}" style="width: ${percent}%"></div>
+                        <div class="bg-primary-600 h-full rounded-full transition-all duration-300 ${pct > 0 && pct < 100 ? 'progress-bar-animated' : ''}" style="width: ${pct}%"></div>
                     </div>
+                    ${subtasksHTML}
+                    <form data-task-id="${task.id}" class="add-subtask-form mt-3 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <input type="text" placeholder="${t.subInputPlaceholder}" class="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs outline-none focus:border-primary-500 transition">
+                        <select class="new-subtask-priority px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold outline-none">
+                            <option value="high">${t.priorityHighOpt}</option>
+                            <option value="medium" selected>${t.priorityMediumOpt}</option>
+                            <option value="low">${t.priorityLowOpt}</option>
+                        </select>
+                        <button type="submit" class="px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-primary-600 text-white text-xs font-bold transition flex items-center justify-center gap-1 shrink-0"><i class="ph-bold ph-plus"></i><span>${t.splitBtn}</span></button>
+                    </form>
                 </div>
-                <div class="space-y-1.5 mb-3">${subtasksHTML}</div>
-                <form class="add-subtask-form flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800" data-task-id="${task.id}">
-                    <input type="text" placeholder="${t.subInputPlaceholder}" class="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs sm:text-sm outline-none focus:border-primary-500 transition">
-                    <button type="submit" class="px-3.5 py-2 rounded-xl bg-primary-50 dark:bg-slate-800 hover:bg-primary-100 dark:hover:bg-slate-700 text-primary-700 dark:text-primary-400 font-bold text-xs transition flex items-center gap-1 shrink-0"><i class="ph-bold ph-plus"></i><span>${t.splitBtn}</span></button>
-                </form>
             `;
 
-            const reRender = () => { if (isTodayContext || currentActiveView === 'today') renderTodayPage(); else renderTasks(); };
+            const reRenderView = () => { if (isTodayContext) renderTodayPage(); else renderTasks(); };
 
             card.querySelector('.task-ctx-trigger').addEventListener('click', (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); openTaskContextMenu(r.left, r.bottom + 6, task.id); });
+            card.querySelector('.edit-main-task-btn').addEventListener('click', () => openInlineEditModal(task.title, (v) => { task.title = v; reRenderView(); scheduleCloudSync(); }));
+            card.querySelector('.edit-main-task-priority').addEventListener('change', (e) => {
+                task.priority = e.target.value;
+                task.basePoints = getBasePointsForPriority(task.priority);
+                updateStatsAndPointsUI();
+                reRenderView();
+                scheduleCloudSync();
+            });
             card.querySelector('.main-task-checkbox').addEventListener('change', (e) => {
-                task.completed = e.target.checked; task.completedAt = task.completed ? formatCompletionTimestamp() : null;
+                task.completed = e.target.checked;
+                task.completedAt = task.completed ? formatCompletionTimestamp() : null;
                 if (task.completed && task.subtasks) task.subtasks.forEach(s => { s.completed = true; if (!s.completedAt) s.completedAt = task.completedAt; });
-                updateStatsAndPointsUI(); reRender(); scheduleCloudSync();
+                updateStatsAndPointsUI(); reRenderView(); pushCloudDataNow();
                 if (task.completed) showToast(t.toastMainDone(calculateTaskPoints(task)));
             });
-            card.querySelector('.edit-main-task-btn').addEventListener('click', () => openInlineEditModal(task.title, (v) => { task.title = v; reRender(); scheduleCloudSync(); }));
-            card.querySelector('.delete-task-btn').addEventListener('click', () => { taskToDeleteId = task.id; deleteModal.classList.remove('hidden'); deleteModal.classList.add('flex'); });
-            card.querySelector('.add-subtask-form').addEventListener('submit', (e) => {
-                e.preventDefault(); const inp = e.target.querySelector('input'); if (!inp.value.trim()) return;
-                if (!task.subtasks) task.subtasks = [];
-                task.subtasks.push({ id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), title: inp.value.trim(), completed: false, completedAt: null });
-                inp.value = ''; updateStatsAndPointsUI(); reRender(); scheduleCloudSync(); showToast(t.toastSubAdded);
-            });
+            card.querySelector('.delete-main-task-btn').addEventListener('click', () => { taskToDeleteId = task.id; deleteModal.classList.remove('hidden'); deleteModal.classList.add('flex'); });
+
             card.querySelectorAll('.subtask-checkbox').forEach(chk => chk.addEventListener('change', (e) => {
-                const sub = task.subtasks.find(s => s.id === e.target.dataset.subId); if (!sub) return;
-                sub.completed = e.target.checked; sub.completedAt = sub.completed ? formatCompletionTimestamp() : null;
-                const allDone = task.subtasks.length > 0 && task.subtasks.every(s => s.completed);
-                if (allDone && !task.completed) { task.completed = true; task.completedAt = formatCompletionTimestamp(); showToast(t.toastAllSubDone(calculateTaskPoints(task))); }
-                else if (!allDone && task.completed) { task.completed = false; task.completedAt = null; }
-                updateStatsAndPointsUI(); reRender(); scheduleCloudSync();
+                const sub = task.subtasks.find(s => s.id === e.target.dataset.subId);
+                if (sub) {
+                    sub.completed = e.target.checked;
+                    sub.completedAt = sub.completed ? formatCompletionTimestamp() : null;
+                    if (task.subtasks.length > 0 && task.subtasks.every(s => s.completed)) {
+                        task.completed = true; task.completedAt = formatCompletionTimestamp();
+                        showToast(t.toastAllSubDone(calculateTaskPoints(task)));
+                    } else if (!sub.completed && task.completed) { task.completed = false; task.completedAt = null; }
+                    updateStatsAndPointsUI(); reRenderView(); pushCloudDataNow();
+                }
             }));
-            card.querySelectorAll('.edit-subtask-btn').forEach(btn => btn.addEventListener('click', (e) => { const sub = task.subtasks.find(s => s.id === e.currentTarget.dataset.subId); if (sub) openInlineEditModal(sub.title, (v) => { sub.title = v; reRender(); scheduleCloudSync(); }); }));
-            card.querySelectorAll('.delete-subtask-btn').forEach(btn => btn.addEventListener('click', (e) => { task.subtasks = task.subtasks.filter(s => s.id !== e.currentTarget.dataset.subId); updateStatsAndPointsUI(); reRender(); scheduleCloudSync(); showToast(t.toastSubDeleted); }));
+
+            card.querySelectorAll('.edit-subtask-priority').forEach(sel => sel.addEventListener('change', (e) => {
+                const sub = task.subtasks.find(s => s.id === e.target.dataset.subId);
+                if (sub) { sub.priority = e.target.value; updateStatsAndPointsUI(); reRenderView(); scheduleCloudSync(); }
+            }));
+
+            card.querySelectorAll('.edit-subtask-btn').forEach(btn => btn.addEventListener('click', (e) => { const sub = task.subtasks.find(s => s.id === e.currentTarget.dataset.subId); if (sub) openInlineEditModal(sub.title, (v) => { sub.title = v; reRenderView(); scheduleCloudSync(); }); }));
+            card.querySelectorAll('.delete-subtask-btn').forEach(btn => btn.addEventListener('click', (e) => { task.subtasks = task.subtasks.filter(s => s.id !== e.currentTarget.dataset.subId); updateStatsAndPointsUI(); reRenderView(); scheduleCloudSync(); showToast(t.toastSubDeleted); }));
+
+            card.querySelector('.add-subtask-form').addEventListener('submit', (e) => {
+                e.preventDefault();
+                const inp = e.target.querySelector('input');
+                const priSel = e.target.querySelector('.new-subtask-priority');
+                if (!inp.value.trim()) return;
+                if (!task.subtasks) task.subtasks = [];
+                task.subtasks.push({ id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), title: inp.value.trim(), priority: priSel.value, completed: false, completedAt: null });
+                inp.value = ''; updateStatsAndPointsUI(); reRenderView(); scheduleCloudSync(); showToast(t.toastSubAdded);
+            });
 
             return card;
         }
@@ -3808,76 +3921,59 @@
             });
             tasksContainer.innerHTML = '';
             if (filtered.length === 0) emptyState.classList.remove('hidden');
-            else { emptyState.classList.add('hidden'); filtered.forEach(tk => tasksContainer.appendChild(createTaskCardElement(tk, false))); }
-            updateStatsAndPointsUI();
+            else { emptyState.classList.add('hidden'); filtered.forEach(tk => tasksContainer.appendChild(buildTaskCardElement(tk, false))); }
         }
 
-        function renderTodayPage() {
-            const todayActiveTasks = tasks.filter(tk => !tk.completed && tk.forToday !== false);
-            todayTasksContainer.innerHTML = '';
-            if (todayActiveTasks.length === 0) todayTasksEmpty.classList.remove('hidden');
-            else { todayTasksEmpty.classList.add('hidden'); todayActiveTasks.forEach(tk => todayTasksContainer.appendChild(createTaskCardElement(tk, true))); }
+        filterBtns.forEach(btn => btn.addEventListener('click', () => {
+            filterBtns.forEach(b => { b.classList.remove('active', 'bg-primary-600', 'text-white', 'shadow-sm'); b.classList.add('bg-white', 'dark:bg-slate-900', 'text-slate-600', 'dark:text-slate-300', 'border', 'border-slate-200', 'dark:border-slate-800'); });
+            btn.classList.add('active', 'bg-primary-600', 'text-white', 'shadow-sm');
+            btn.classList.remove('bg-white', 'dark:bg-slate-900', 'text-slate-600', 'dark:text-slate-300', 'border', 'border-slate-200', 'dark:border-slate-800');
+            currentFilter = btn.dataset.filter; renderTasks();
+        }));
+        taskSearchInput.addEventListener('input', (e) => { searchQuery = e.target.value; renderTasks(); });
 
-            const todaySchs = schedules.filter(sch => Array.isArray(sch.days) && sch.days[todayWeekdayIdx]);
+        function renderTodayPage() {
+            const todayTasks = tasks.filter(t => !t.completed && t.forToday !== false);
+            todayTasksContainer.innerHTML = '';
+            if (todayTasks.length === 0) todayTasksEmpty.classList.remove('hidden');
+            else { todayTasksEmpty.classList.add('hidden'); todayTasks.forEach(tk => todayTasksContainer.appendChild(buildTaskCardElement(tk, true))); }
+
+            const todaySchs = schedules.filter(sch => Boolean(sch.days && sch.days[todayWeekdayIdx]));
             todaySchedulesContainer.innerHTML = '';
             if (todaySchs.length === 0) todaySchedulesEmpty.classList.remove('hidden');
             else {
                 todaySchedulesEmpty.classList.add('hidden');
                 todaySchs.forEach(sch => {
                     const sIdx = schedules.indexOf(sch);
-                    const div = document.createElement('div');
-                    div.className = "p-4 rounded-2xl bg-white dark:bg-slate-900 border border-purple-200/80 dark:border-purple-900/60 shadow-sm space-y-2.5";
-                    div.innerHTML = `<div class="flex items-center justify-between gap-2"><div class="flex items-center gap-3"><input type="checkbox" ${sch.completed ? 'checked' : ''} data-sidx="${sIdx}" class="today-sch-chk w-5 h-5 cursor-pointer"><span class="font-extrabold text-sm text-slate-900 dark:text-white ${sch.completed ? 'line-through text-slate-400' : ''}">${escapeHTML(sch.title)}</span></div><span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300">+15 ${currentLang === 'ar' ? 'نقطة' : 'pts'}</span></div>`;
-                    div.querySelector('.today-sch-chk').addEventListener('change', (e) => { sch.completed = e.target.checked; sch.completedAt = sch.completed ? formatCompletionTimestamp() : null; sch.completedAtIso = sch.completed ? new Date().toISOString() : null; updateStatsAndPointsUI(); renderTodayPage(); scheduleCloudSync(); });
-                    todaySchedulesContainer.appendChild(div);
+                    const row = document.createElement('div');
+                    row.className = "p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex items-center justify-between gap-3";
+                    row.innerHTML = `<div class="flex items-center gap-3 min-w-0"><input type="checkbox" ${sch.completed ? 'checked' : ''} data-sidx="${sIdx}" class="today-sch-chk w-5 h-5 cursor-pointer"><span class="font-bold text-sm truncate ${sch.completed ? 'line-through text-slate-400' : ''}">${escapeHTML(sch.title)}</span></div><span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-300 shrink-0">${currentLang === 'ar' ? weekDaysList[todayWeekdayIdx].ar : weekDaysList[todayWeekdayIdx].en}</span>`;
+                    row.querySelector('.today-sch-chk').addEventListener('change', (e) => { sch.completed = e.target.checked; sch.completedAt = sch.completed ? formatCompletionTimestamp() : null; sch.completedAtIso = sch.completed ? new Date().toISOString() : null; updateStatsAndPointsUI(); renderTodayPage(); pushCloudDataNow(); });
+                    todaySchedulesContainer.appendChild(row);
                 });
             }
-            updateStatsAndPointsUI();
         }
 
-        // Context Menu Actions for Tasks
-        ctxAddTimer.addEventListener('click', () => { if (contextMenuTaskId) addTaskToTimerQueue(contextMenuTaskId); taskContextMenu.classList.add('hidden'); contextMenuTaskId = null; });
-        ctxCloneTask.addEventListener('click', () => {
-            const orig = tasks.find(t => t.id === contextMenuTaskId);
-            if (orig) { tasks.unshift({ ...orig, id: 'task_' + Date.now() + Math.random().toString(36).substr(2, 4), completed: false, completedAt: null, subtasks: (orig.subtasks || []).map(s => ({ ...s, id: 'sub_' + Date.now() + Math.random().toString(36).substr(2, 4), completed: false, completedAt: null })) }); updateStatsAndPointsUI(); renderTasks(); scheduleCloudSync(); showToast(currentLang === 'ar' ? 'تم نسخ المهمة بنجاح 📋' : 'Task cloned 📋'); }
-            taskContextMenu.classList.add('hidden'); contextMenuTaskId = null;
-        });
-        ctxCloneSchedule.addEventListener('click', () => {
-            const orig = tasks.find(t => t.id === contextMenuTaskId);
-            if (orig) { schedules.unshift({ id: 'sch_' + Date.now(), title: orig.title, days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null, subtasks: (orig.subtasks || []).map(s => ({ id: 'ssch_' + Date.now() + Math.random().toString(36).substr(2, 4), title: s.title, priority: 'medium', days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null })) }); scheduleCloudSync(); showToast(currentLang === 'ar' ? 'تم نسخ المهمة كجدول 📅' : 'Cloned as Schedule 📅'); }
-            taskContextMenu.classList.add('hidden'); contextMenuTaskId = null;
-        });
-        ctxConvertSchedule.addEventListener('click', () => {
-            const idx = tasks.findIndex(t => t.id === contextMenuTaskId);
-            if (idx !== -1) { const orig = tasks.splice(idx, 1)[0]; schedules.unshift({ id: 'sch_' + Date.now(), title: orig.title, days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null, subtasks: (orig.subtasks || []).map(s => ({ id: 'ssch_' + Date.now() + Math.random().toString(36).substr(2, 4), title: s.title, priority: 'medium', days: [true, false, true, false, true, false, false], completed: false, completedAt: null, completedAtIso: null })) }); updateStatsAndPointsUI(); if (currentActiveView === 'today') renderTodayPage(); else renderTasks(); scheduleCloudSync(); showToast(currentLang === 'ar' ? 'تم تحويل المهمة إلى جدول 📅' : 'Converted to Schedule 📅'); }
-            taskContextMenu.classList.add('hidden'); contextMenuTaskId = null;
-        });
-        ctxDeleteTask.addEventListener('click', () => { if (contextMenuTaskId) { taskToDeleteId = contextMenuTaskId; deleteModal.classList.remove('hidden'); deleteModal.classList.add('flex'); } taskContextMenu.classList.add('hidden'); contextMenuTaskId = null; });
-
-        // Trash Logic
         function updateTrashBadge() { trashBadge.textContent = trashItems.length; if (emptyTrashBtn) emptyTrashBtn.disabled = trashItems.length === 0; }
+
         function renderTrashPage() {
-            updateTrashBadge(); trashListContainer.innerHTML = '';
+            updateTrashBadge();
+            trashListContainer.innerHTML = '';
             if (trashItems.length === 0) { trashEmptyState.classList.remove('hidden'); return; }
             trashEmptyState.classList.add('hidden');
             trashItems.forEach((item, idx) => {
                 const row = document.createElement('div');
-                row.className = "p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3";
-                row.innerHTML = `<div><span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${item.type === 'task' ? 'bg-primary-100 text-primary-700' : 'bg-purple-100 text-purple-700'}">${item.type === 'task' ? (currentLang === 'ar' ? 'مهمة' : 'Task') : (currentLang === 'ar' ? 'جدول' : 'Schedule')}</span><h4 class="font-bold text-sm text-slate-900 dark:text-white mt-1">${escapeHTML(item.data.title)}</h4></div><div class="flex items-center gap-2"><button type="button" data-idx="${idx}" class="restore-trash-btn px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold">${currentLang === 'ar' ? 'استعادة' : 'Restore'}</button><button type="button" data-idx="${idx}" class="perm-delete-trash-btn px-3 py-1.5 rounded-xl bg-red-100 text-red-600 text-xs font-bold">${currentLang === 'ar' ? 'حذف نهائي' : 'Delete'}</button></div>`;
+                row.className = "p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3";
+                row.innerHTML = `<div><span class="font-bold text-sm text-slate-900 dark:text-white">${escapeHTML(item.data.title)}</span><p class="text-[11px] text-slate-400">${getLocalizedTimestamp(item.deletedAt)}</p></div><div class="flex items-center gap-2"><button type="button" data-idx="${idx}" class="restore-trash-btn px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold">${currentLang === 'ar' ? 'استعادة' : 'Restore'}</button><button type="button" data-idx="${idx}" class="perm-delete-trash-btn px-3 py-1.5 rounded-xl bg-red-100 text-red-700 text-xs font-bold">${currentLang === 'ar' ? 'حذف نهائي' : 'Delete'}</button></div>`;
                 trashListContainer.appendChild(row);
             });
             document.querySelectorAll('.restore-trash-btn').forEach(btn => btn.addEventListener('click', (e) => { const it = trashItems.splice(e.currentTarget.dataset.idx, 1)[0]; if (it.type === 'task') tasks.unshift(it.data); else schedules.unshift(it.data); updateStatsAndPointsUI(); renderTrashPage(); scheduleCloudSync(); }));
-            document.querySelectorAll('.perm-delete-trash-btn').forEach(btn => btn.addEventListener('click', (e) => { trashItems.splice(e.currentTarget.dataset.idx, 1); updateTrashBadge(); renderTrashPage(); scheduleCloudSync(); }));
+            document.querySelectorAll('.perm-delete-trash-btn').forEach(btn => btn.addEventListener('click', (e) => { trashItems.splice(e.currentTarget.dataset.idx, 1); updateStatsAndPointsUI(); renderTrashPage(); scheduleCloudSync(); }));
         }
-        emptyTrashBtn.addEventListener('click', () => { trashItems = []; updateTrashBadge(); renderTrashPage(); scheduleCloudSync(); });
 
-        filterBtns.forEach(btn => btn.addEventListener('click', () => {
-            filterBtns.forEach(b => { b.classList.remove('active', 'bg-primary-600', 'text-white', 'shadow-sm'); b.classList.add('bg-white', 'dark:bg-slate-900', 'text-slate-600', 'dark:text-slate-300', 'border', 'border-slate-200', 'dark:border-slate-800'); });
-            btn.classList.add('active', 'bg-primary-600', 'text-white', 'shadow-sm'); btn.classList.remove('bg-white', 'dark:bg-slate-900', 'text-slate-600', 'dark:text-slate-300', 'border', 'border-slate-200', 'dark:border-slate-800');
-            currentFilter = btn.dataset.filter; renderTasks();
-        }));
-        taskSearchInput.addEventListener('input', (e) => { searchQuery = e.target.value; renderTasks(); });
-        cancelDeleteBtn.addEventListener('click', () => { taskToDeleteId = null; deleteModal.classList.add('hidden'); deleteModal.classList.remove('flex'); });
+        emptyTrashBtn.addEventListener('click', () => { trashItems = []; updateStatsAndPointsUI(); renderTrashPage(); scheduleCloudSync(); });
+
+        cancelDeleteBtn.addEventListener('click', () => { deleteModal.classList.add('hidden'); deleteModal.classList.remove('flex'); taskToDeleteId = null; });
         confirmDeleteBtn.addEventListener('click', () => {
             if (taskToDeleteId) {
                 const idx = tasks.findIndex(t => t.id === taskToDeleteId);
@@ -3890,19 +3986,14 @@
                     scheduleCloudSync();
                 }
             }
-            taskToDeleteId = null; deleteModal.classList.add('hidden'); deleteModal.classList.remove('flex');
+            deleteModal.classList.add('hidden'); deleteModal.classList.remove('flex'); taskToDeleteId = null;
         });
 
-        function escapeHTML(str) { return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;'); }
-
-        // Initialize App
-        applyActiveFont();
-        applyActiveTheme();
-        updatePomoDisplay();
-        updateConsentSettingsUI();
+        // Initial Boot
+        restoreFromLocalStorage();
         applyLanguage();
-        updateStatsAndPointsUI();
-        fetchGlobalMessages();
+        updatePomoDisplay();
+        updateLeaderboardCountdown();
     </script>
 </body>
 </html>
